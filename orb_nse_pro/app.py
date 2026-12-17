@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
-from orb_core import Config, build_signal, backtest_one, clean_ohlcv
+from orb_core import Config, build_signal, build_open_extreme_signal, backtest_one, backtest_open_extreme, clean_ohlcv
 from live_feed import LiveFeedManager
 from upstox_data import backfill_current_session, fetch_nse_equity_universe, fetch_historical_candles
 
@@ -84,7 +84,9 @@ with live_tab:
             if len(df)<60:continue
             for tf in ('1m','5m'):
                 sig=build_signal(df,sym,cfg,tf)
-                if sig:rows.append({'instrument_key':key,**sig})
+                if sig:rows.append({'instrument_key':key,'strategy':'ORB',**sig})
+                oh=build_open_extreme_signal(df,sym,cfg,tf,equality_tolerance_pct=0.0005,min_move_pct=0.0015)
+                if oh:rows.append({'instrument_key':key,'strategy':'Open=High/Low',**oh})
         result=pd.DataFrame(rows)
         if not result.empty:
             sigs=result[result.signal.isin(['BUY','SELL'])]
@@ -92,12 +94,12 @@ with live_tab:
             a,b,c=st.columns(3);a.metric('BUY setups',buys);b.metric('SELL setups',sells);c.metric('Watch / wait',int((result.signal.isin(['WATCH','WAIT'])).sum()))
             st.subheader('Confirmed setups')
             cols=['symbol','entry_tf','signal','price','entry','sl','target1','target2','quantity','score','rel_volume','reason']
-            st.dataframe(sigs[[x for x in cols if x in sigs]].sort_values('score',ascending=False),use_container_width=True,hide_index=True)
+            st.dataframe(sigs[[x for x in ['strategy']+cols if x in sigs]].sort_values('score',ascending=False) if 'score' in sigs else sigs[[x for x in ['strategy']+cols if x in sigs]],use_container_width=True,hide_index=True)
             st.subheader('Watchlist / no-trade')
             watch=result[result.signal.isin(['WATCH','WAIT'])]
-            st.dataframe(watch[[x for x in ['symbol','entry_tf','signal','price','orh','orl','score','reason'] if x in watch]],use_container_width=True,hide_index=True)
+            st.dataframe(watch[[x for x in ['strategy','symbol','entry_tf','setup','signal','price','opening_price','orh','orl','score','reason'] if x in watch]],use_container_width=True,hide_index=True)
             st.download_button('Download live scan CSV',result.to_csv(index=False).encode(),file_name='orb_live_scan.csv',mime='text/csv')
-            choices=result.symbol.astype(str)+' · '+result.entry_tf.astype(str)
+            choices=result.symbol.astype(str)+' · '+result.entry_tf.astype(str)+' · '+result.strategy.astype(str)
             selected=st.selectbox('Inspect stock',choices.tolist())
             chosen=result.iloc[choices.tolist().index(selected)]
             st.json(chosen.drop(labels=['instrument_key'],errors='ignore').to_dict())
@@ -129,7 +131,9 @@ with bt_tab:
     today=pd.Timestamp.now(tz=IST).date()
     start_date=st.date_input('From date',value=today-timedelta(days=20),max_value=today)
     end_date=st.date_input('To date',value=today,max_value=today)
+    bt_strategy=st.radio('Backtest strategy',['ORB','Open=High / Open=Low','Compare both'],horizontal=True)
     entry_tf=st.radio('Entry model',['1m','5m'],horizontal=True)
+    st.caption('Open=High/Open=Low uses 0.05% equality tolerance and requires at least 0.15% move away before a retest. Signals use completed intraday candles only.')
     cost=st.number_input('Estimated round-trip costs + slippage (basis points)',min_value=0.0,max_value=100.0,value=11.0,step=1.0)
     if st.button('Fetch Upstox candles & run backtest',type='primary'):
         try:
@@ -151,15 +155,24 @@ with bt_tab:
             price_fig=go.Figure(data=[go.Candlestick(x=df.index,open=df.open,high=df.high,low=df.low,close=df.close,name=symbol)])
             price_fig.update_layout(title=f'{symbol} — Upstox 1-minute historical candles',height=430,xaxis_rangeslider_visible=False)
             st.plotly_chart(price_fig,use_container_width=True)
-            trades=backtest_one(df,symbol,cfg,entry_tf,cost_bps=float(cost),slippage_bps=0)
+            if bt_strategy=='ORB':
+                trades=backtest_one(df,symbol,cfg,entry_tf,cost_bps=float(cost),slippage_bps=0)
+            elif bt_strategy=='Open=High / Open=Low':
+                trades=backtest_open_extreme(df,symbol,cfg,entry_tf,cost_bps=float(cost),equality_tolerance_pct=0.0005,min_move_pct=0.0015)
+            else:
+                orb_trades=backtest_one(df,symbol,cfg,entry_tf,cost_bps=float(cost),slippage_bps=0)
+                oh_trades=backtest_open_extreme(df,symbol,cfg,entry_tf,cost_bps=float(cost),equality_tolerance_pct=0.0005,min_move_pct=0.0015)
+                if not orb_trades.empty: orb_trades['strategy']='ORB'
+                if not oh_trades.empty: oh_trades['strategy']='Open=High/Low'
+                trades=pd.concat([orb_trades,oh_trades],ignore_index=True) if not orb_trades.empty or not oh_trades.empty else pd.DataFrame()
             if trades.empty:
                 a,b,c,d=st.columns(4)
                 a.metric('Completed trades',0)
                 b.metric('Win rate','—')
                 c.metric('Net P&L','₹0.00')
                 d.metric('Profit factor','—')
-                st.warning('Candles were fetched successfully, but no trade passed every ORB entry filter in this date range. This is a valid zero-trade backtest, not a data-fetch failure.')
-                st.info('Try a longer date range, or inspect whether the 15-minute opening range, 5-minute breakout, retest, VWAP, EMA, relative-volume, swing-structure and supply/demand conditions aligned.')
+                st.warning('Candles were fetched successfully, but no trade met the selected strategy rules in this date range. This is a valid zero-trade backtest, not a data-fetch failure.')
+                st.info('For Open=High/Open=Low, the opening level must remain within 0.05%, price must move at least 0.15% away, then a completed 1m/5m candle must retest and reject the level.')
                 with st.expander('Inspect fetched candle data'):
                     st.dataframe(df.tail(1000),use_container_width=True)
             else:
@@ -216,6 +229,7 @@ with bt_tab:
 with diag_tab:
     st.subheader('How the live engine works')
     st.markdown('''
+- **Open=High/Open=Low:** intraday opening price is compared with the running session high/low using 0.05% tolerance. Price must first move at least 0.15% away, then a completed 1m/5m candle must retest the opening level and reject it. This is a separate strategy from ORB.
 - **Feed:** official Upstox `MarketDataStreamerV3` SDK, `full` mode, with reconnect enabled. The SDK decodes the V3 protobuf feed.
 - **Refresh:** dashboard view auto-refreshes every 3 seconds while the app is open.
 - **Instrument master:** latest NSE equity master is downloaded automatically from Upstox's public compressed JSON file; no master CSV upload.
