@@ -5,7 +5,6 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
-from streamlit_autorefresh import st_autorefresh
 from orb_core import Config, build_signal, backtest_one, clean_ohlcv
 from live_feed import LiveFeedManager
 from upstox_data import backfill_current_session, fetch_nse_equity_universe, fetch_historical_candles
@@ -42,7 +41,6 @@ def load_universe():
 
 live_tab,bt_tab,diag_tab=st.tabs(['Live Scanner','Backtesting','Diagnostics & Method'])
 with live_tab:
-    st_autorefresh(interval=3000,key='orb_live_autorefresh')
     c1,c2,c3=st.columns([1,1,2])
     start=c1.button('▶ Start WebSocket',type='primary',use_container_width=True)
     stop=c2.button('■ Stop feed',use_container_width=True)
@@ -114,13 +112,13 @@ with live_tab:
         else:st.warning('No eligible symbols yet. Need 60 completed 1-minute bars and a complete 09:15–09:29 opening range.')
         if errors:
             with st.expander(f'Feed diagnostics ({len(errors)})'):st.text('\n'.join(errors[-30:]))
-        st.caption('The dashboard refresh button reruns the view. WebSocket callbacks continue in the background while this Streamlit process remains running.')
+        st.caption('Use Refresh dashboard to update live signals. Automatic page refresh is disabled so it cannot interrupt a historical backtest. WebSocket callbacks continue in the background while this Streamlit process remains running.')
     else:
         st.info('Enter your Upstox token and press Start WebSocket. The NSE equity instrument list is downloaded automatically from Upstox. For an ORB session, start before 09:15 IST.')
 
 with bt_tab:
     st.subheader('Historical ORB backtest')
-    st.write('Historical candles are fetched directly from Upstox V3. No CSV upload is required.')
+    st.write('Historical candles are fetched directly from Upstox V3. No CSV upload is required. The live dashboard no longer auto-refreshes this page, so it will not interrupt the backtest.')
     try:
         master=load_nse_master()
         bt_symbols=master.symbol.tolist()
