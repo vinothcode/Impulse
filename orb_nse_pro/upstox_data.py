@@ -28,15 +28,37 @@ def fetch_nse_equity_universe(timeout=TIMEOUT):
             .rename(columns={'trading_symbol':'symbol'})
             .drop_duplicates('symbol').sort_values('symbol').reset_index(drop=True))
 
-def _get_candles(url,token,timeout=TIMEOUT):
-    r=requests.get(url,headers=_headers(token),timeout=timeout)
-    if not r.ok:
-        try: detail=r.json()
-        except Exception: detail=r.text[:500]
-        raise RuntimeError(f'Upstox HTTP {r.status_code}: {detail}')
-    payload=r.json()
-    if payload.get('status')!='success': raise RuntimeError(f'Upstox candle response: {payload}')
-    return normalize_candles(payload.get('data',{}).get('candles',[]))
+def _get_candles(url,token,timeout=TIMEOUT,max_retries=5):
+    """
+    Request candles with conservative Cloudflare/Upstox 429 recovery.
+    Cloudflare Error 1015 commonly supplies retry_after=30; respect it,
+    then use exponential backoff. Never hammer the endpoint after a block.
+    """
+    for attempt in range(max_retries+1):
+        r=requests.get(url,headers=_headers(token),timeout=timeout)
+        if r.status_code == 429:
+            try: detail=r.json()
+            except Exception: detail={'message':r.text[:500]}
+            retry_after=detail.get('retry_after') if isinstance(detail,dict) else None
+            try:
+                wait=max(30.0,float(retry_after)) if retry_after is not None else 30.0*(2**attempt)
+            except (TypeError,ValueError):
+                wait=30.0*(2**attempt)
+            if attempt >= max_retries:
+                raise RuntimeError(
+                    f'Upstox HTTP 429 rate limit persisted after {max_retries} retries. '
+                    f'Last response: {detail}. Stop requests and try again later.'
+                )
+            time.sleep(wait)
+            continue
+        if not r.ok:
+            try: detail=r.json()
+            except Exception: detail=r.text[:500]
+            raise RuntimeError(f'Upstox HTTP {r.status_code}: {detail}')
+        payload=r.json()
+        if payload.get('status')!='success': raise RuntimeError(f'Upstox candle response: {payload}')
+        return normalize_candles(payload.get('data',{}).get('candles',[]))
+    raise RuntimeError('Upstox candle request ended without a response.')
 
 def backfill_current_session(token, universe, max_rps=3.0, timeout=TIMEOUT):
     """Fetch today's available 1m candles once per instrument; conservative 3 req/s throttle."""
