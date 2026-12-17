@@ -248,8 +248,8 @@ def build_signal(df:pd.DataFrame,symbol:str,cfg:Config,entry_tf='1m'):
                 'Lower high':structure['lower_high'],'Retest':retest,'Supply/demand':zone_clear}
         pivot=structure['last_pivot_high']
     trend=identify_trend(day)
-    checks['15m trend']=trend['trend_valid_buy'] if side=='BUY' else trend['trend_valid_sell']
-    checks['5m trend']=checks['15m trend']
+    checks['15m trend']=trend['trend_15m']==('UP' if side=='BUY' else 'DOWN')
+    checks['5m trend']=trend['trend_5m']==('UP' if side=='BUY' else 'DOWN')
     score=sum(bool(v) for v in checks.values())
     if not retest: status='WAIT'; reason='Breakout confirmed; waiting for valid retest'
     else:
