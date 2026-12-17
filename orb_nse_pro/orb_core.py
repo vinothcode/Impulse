@@ -218,6 +218,174 @@ def build_signal(df:pd.DataFrame,symbol:str,cfg:Config,entry_tf='1m'):
     return out
 
 
+
+def build_open_extreme_signal(df: pd.DataFrame, symbol: str, cfg: Config,
+                              entry_tf='1m', equality_tolerance_pct=0.0005,
+                              min_move_pct=0.0015):
+    """
+    Intraday Open=High / Open=Low retest setup.
+    Uses only candles available through the latest completed bar.
+    Equality tolerance defaults to 0.05%; requires a 0.15% move away
+    before a retest can trigger.
+    """
+    if entry_tf not in ('1m','5m'):
+        raise ValueError("entry_tf must be '1m' or '5m'")
+    x=clean_ohlcv(df)
+    if x.empty:
+        return None
+    day_date=x.index[-1].date()
+    start=pd.Timestamp(datetime.combine(day_date,cfg.market_open),tz=IST)
+    end=pd.Timestamp(datetime.combine(day_date,cfg.market_close),tz=IST)
+    day=x[(x.index>=start)&(x.index<end)]
+    if len(day)<2 or day.index[0].time()!=cfg.market_open:
+        return {'symbol':symbol,'entry_tf':entry_tf,'signal':'WAIT',
+                'reason':'Waiting for the 09:15 opening candle and follow-through'}
+    # For 5m entries, evaluate the latest fully completed 5-minute candle.
+    if entry_tf=='5m':
+        bars=resample_5m(day)
+        if bars.empty:
+            return {'symbol':symbol,'entry_tf':entry_tf,'signal':'WAIT','reason':'Waiting for completed 5-minute candle'}
+        ts=bars.index[-1]+pd.Timedelta(minutes=4)
+        if ts not in day.index:
+            return {'symbol':symbol,'entry_tf':entry_tf,'signal':'WAIT','reason':'Waiting for full 5-minute candle'}
+        last=bars.iloc[-1]
+        history=day.loc[:ts]
+    else:
+        ts=day.index[-1]
+        last=day.iloc[-1]
+        history=day
+    opening=float(day.iloc[0].open)
+    running_high=float(history.high.max())
+    running_low=float(history.low.min())
+    high_gap=(running_high-opening)/opening
+    low_gap=(opening-running_low)/opening
+    tol=float(equality_tolerance_pct)
+    near_open_high=high_gap<=tol
+    near_open_low=low_gap<=tol
+    # Require a meaningful move away from the opening level before retest.
+    moved_down=running_low<=opening*(1-float(min_move_pct))
+    moved_up=running_high>=opening*(1+float(min_move_pct))
+    side=None
+    reason='No Open=High / Open=Low retest yet'
+    # If both conditions somehow hold in a narrow range, do not force a direction.
+    if near_open_high and moved_down:
+        if float(last.high)>=opening*(1-tol) and float(last.close)<opening and float(last.close)<float(last.open):
+            side='SELL'
+            reason='Open=High resistance retest with bearish rejection'
+    if near_open_low and moved_up:
+        if float(last.low)<=opening*(1+tol) and float(last.close)>opening and float(last.close)>float(last.open):
+            if side is None:
+                side='BUY'
+                reason='Open=Low support retest with bullish rejection'
+            else:
+                side=None
+                reason='Ambiguous simultaneous Open=High and Open=Low conditions'
+    if side is None:
+        status='WATCH' if (near_open_high or near_open_low) else 'WAIT'
+        setup='OPEN=HIGH' if near_open_high else ('OPEN=LOW' if near_open_low else 'NONE')
+        return {'symbol':symbol,'entry_tf':entry_tf,'signal':status,'setup':setup,
+                'price':float(last.close),'opening_price':opening,
+                'running_high':running_high,'running_low':running_low,
+                'open_high_gap_pct':high_gap*100,'open_low_gap_pct':low_gap*100,
+                'reason':reason}
+    entry=float(last.close)
+    if side=='SELL':
+        sl=max(float(last.high),opening*(1+tol))
+        risk=sl-entry
+        direction=-1
+    else:
+        sl=min(float(last.low),opening*(1-tol))
+        risk=entry-sl
+        direction=1
+    if risk<=0:
+        return {'symbol':symbol,'entry_tf':entry_tf,'signal':'WAIT','setup':side,
+                'reason':'Invalid retest stop distance'}
+    return {'symbol':symbol,'entry_tf':entry_tf,'signal':side,'setup':'OPEN=HIGH' if side=='SELL' else 'OPEN=LOW',
+            'timestamp':str(ts),'price':entry,'entry':entry,'sl':sl,
+            'target1':entry+direction*cfg.min_rr*risk,
+            'target2':entry+direction*cfg.target2_rr*risk,
+            'quantity':max(0,int(cfg.risk_per_trade/risk)),
+            'opening_price':opening,'running_high':running_high,'running_low':running_low,
+            'open_high_gap_pct':high_gap*100,'open_low_gap_pct':low_gap*100,
+            'reason':reason}
+
+
+def backtest_open_extreme(df: pd.DataFrame, symbol: str, cfg: Config, entry_tf='1m',
+                          cost_bps=11.0, equality_tolerance_pct=0.0005,
+                          min_move_pct=0.0015):
+    """Intraday Open=High/Open=Low retest backtest; signal at close, fill next bar open."""
+    x=clean_ohlcv(df)
+    trades=[]
+    if x.empty:
+        return pd.DataFrame()
+    for day_date in sorted(set(x.index.date)):
+        day=x[x.index.date==day_date]
+        start=pd.Timestamp(datetime.combine(day_date,cfg.market_open),tz=IST)
+        end=pd.Timestamp(datetime.combine(day_date,cfg.market_close),tz=IST)
+        day=day[(day.index>=start)&(day.index<end)]
+        if len(day)<3 or day.index[0].time()!=cfg.market_open:
+            continue
+        pos=None
+        taken=False
+        for i in range(1,len(day)):
+            bar=day.iloc[i]
+            ts=day.index[i]
+            if pos:
+                exit_px=None
+                why=None
+                if pos['side']=='BUY':
+                    if bar.low<=pos['sl']:
+                        exit_px=pos['sl'];why='SL'
+                    elif bar.high>=pos['target2']:
+                        exit_px=pos['target2'];why='TARGET2'
+                    elif bar.high>=pos['target1']:
+                        exit_px=pos['target1'];why='TARGET1'
+                else:
+                    if bar.high>=pos['sl']:
+                        exit_px=pos['sl'];why='SL'
+                    elif bar.low<=pos['target2']:
+                        exit_px=pos['target2'];why='TARGET2'
+                    elif bar.low<=pos['target1']:
+                        exit_px=pos['target1'];why='TARGET1'
+                if exit_px is not None:
+                    gross=(exit_px-pos['entry'])*pos['qty']*(1 if pos['side']=='BUY' else -1)
+                    turnover=abs(pos['entry']*pos['qty'])+abs(exit_px*pos['qty'])
+                    costs=turnover*cost_bps/10000
+                    trades.append({**pos,'exit_time':ts,'exit':float(exit_px),
+                                   'gross_pnl':gross,'costs':costs,
+                                   'pnl':gross-costs,'exit_reason':why})
+                    pos=None
+            if pos is None and not taken:
+                hist=day.iloc[:i]
+                sig=build_open_extreme_signal(hist,symbol,cfg,entry_tf,
+                    equality_tolerance_pct=equality_tolerance_pct,
+                    min_move_pct=min_move_pct)
+                if sig and sig.get('signal') in ('BUY','SELL') and sig.get('sl') is not None:
+                    entry=float(bar.open)
+                    side=sig['signal']
+                    sl=float(sig['sl'])
+                    risk=abs(entry-sl)
+                    valid=(side=='BUY' and sl<entry) or (side=='SELL' and sl>entry)
+                    qty=int(cfg.risk_per_trade/risk) if risk>0 else 0
+                    if valid and qty>=1:
+                        direction=1 if side=='BUY' else -1
+                        pos={'symbol':symbol,'side':side,'setup':sig.get('setup'),
+                             'entry_time':ts,'signal_close':float(sig['price']),
+                             'entry':entry,'sl':sl,
+                             'target1':entry+direction*cfg.min_rr*risk,
+                             'target2':entry+direction*cfg.target2_rr*risk,
+                             'qty':qty,'risk_per_share':risk,'entry_tf':entry_tf}
+                        taken=True
+        if pos:
+            last=day.iloc[-1]
+            exit_px=float(last.close)
+            gross=(exit_px-pos['entry'])*pos['qty']*(1 if pos['side']=='BUY' else -1)
+            costs=(abs(pos['entry']*pos['qty'])+abs(exit_px*pos['qty']))*cost_bps/10000
+            trades.append({**pos,'exit_time':day.index[-1],'exit':exit_px,
+                           'gross_pnl':gross,'costs':costs,'pnl':gross-costs,
+                           'exit_reason':'EOD'})
+    return pd.DataFrame(trades)
+
 def backtest_one(df:pd.DataFrame,symbol:str,cfg:Config,entry_tf='1m',cost_bps=8.0,slippage_bps=3.0):
     """Conservative bar-by-bar simulation. Signal at close; entry next bar open; stop wins if both touched."""
     x=clean_ohlcv(df); trades=[]
