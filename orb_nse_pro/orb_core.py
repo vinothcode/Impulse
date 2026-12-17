@@ -263,8 +263,9 @@ def build_open_extreme_signal(df: pd.DataFrame, symbol: str, cfg: Config,
     near_open_high=high_gap<=tol
     near_open_low=low_gap<=tol
     # Require a meaningful move away from the opening level before retest.
-    moved_down=running_low<=opening*(1-float(min_move_pct))
-    moved_up=running_high>=opening*(1+float(min_move_pct))
+    prior=history.iloc[:-1]
+    moved_down=(not prior.empty) and float(prior.low.min())<=opening*(1-float(min_move_pct))
+    moved_up=(not prior.empty) and float(prior.high.max())>=opening*(1+float(min_move_pct))
     side=None
     reason='No Open=High / Open=Low retest yet'
     # If both conditions somehow hold in a narrow range, do not force a direction.
