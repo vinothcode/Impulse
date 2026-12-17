@@ -87,6 +87,57 @@ def resample_5m(df: pd.DataFrame) -> pd.DataFrame:
     return out[(counts>=5)&out.close.notna()]
 
 
+
+def resample_15m(df: pd.DataFrame) -> pd.DataFrame:
+    """Return only complete 15-minute candles aligned to the 09:15 NSE open."""
+    if df.empty:
+        return df.copy()
+    x=clean_ohlcv(df)
+    rule=dict(origin='start_day',offset='9h15min',label='left',closed='left')
+    out=x.resample('15min',**rule).agg(
+        {'open':'first','high':'max','low':'min','close':'last','volume':'sum'})
+    counts=x.close.resample('15min',**rule).count()
+    return out[(counts>=15)&out.close.notna()]
+
+
+def identify_trend(df: pd.DataFrame):
+    """
+    Strict multi-timeframe trend gate.
+    15m: EMA 3/8; 5m: EMA 5/13.
+    Requires sufficient completed candles and rising/falling fast EMA on both TFs.
+    """
+    x=clean_ohlcv(df)
+    five=resample_5m(x)
+    fifteen=resample_15m(x)
+    result={'trend_15m':'INSUFFICIENT','trend_5m':'INSUFFICIENT',
+            'trend':'INSUFFICIENT','adx_15m':None,'trend_valid_buy':False,
+            'trend_valid_sell':False,'trend_reason':'Waiting for enough completed trend candles'}
+    if len(five)>=13:
+        f5=five.close.ewm(span=5,adjust=False).mean()
+        s5=five.close.ewm(span=13,adjust=False).mean()
+        if f5.iloc[-1]>s5.iloc[-1] and f5.iloc[-1]>f5.iloc[-2] and five.close.iloc[-1]>f5.iloc[-1]:
+            result['trend_5m']='UP'
+        elif f5.iloc[-1]<s5.iloc[-1] and f5.iloc[-1]<f5.iloc[-2] and five.close.iloc[-1]<f5.iloc[-1]:
+            result['trend_5m']='DOWN'
+        else:
+            result['trend_5m']='SIDEWAYS'
+    if len(fifteen)>=8:
+        f15=fifteen.close.ewm(span=3,adjust=False).mean()
+        s15=fifteen.close.ewm(span=8,adjust=False).mean()
+        if f15.iloc[-1]>s15.iloc[-1] and f15.iloc[-1]>f15.iloc[-2] and fifteen.close.iloc[-1]>f15.iloc[-1]:
+            result['trend_15m']='UP'
+        elif f15.iloc[-1]<s15.iloc[-1] and f15.iloc[-1]<f15.iloc[-2] and fifteen.close.iloc[-1]<f15.iloc[-1]:
+            result['trend_15m']='DOWN'
+        else:
+            result['trend_15m']='SIDEWAYS'
+    if result['trend_15m']==result['trend_5m']=='UP':
+        result.update(trend='UP',trend_valid_buy=True,trend_reason='15m and 5m trends aligned UP')
+    elif result['trend_15m']==result['trend_5m']=='DOWN':
+        result.update(trend='DOWN',trend_valid_sell=True,trend_reason='15m and 5m trends aligned DOWN')
+    elif 'INSUFFICIENT' not in (result['trend_15m'],result['trend_5m']):
+        result.update(trend='MIXED',trend_reason='15m and 5m trends are not aligned')
+    return result
+
 def _pivot_values(s: pd.Series, left=2, right=2, is_high=True):
     vals=s.to_numpy(dtype=float); out=[]
     for i in range(left,len(vals)-right):
@@ -196,6 +247,9 @@ def build_signal(df:pd.DataFrame,symbol:str,cfg:Config,entry_tf='1m'):
         checks={'VWAP':px<vwap,'EMA':px<ema20<ema50,'Volume':relvol>=cfg.relative_volume_min,
                 'Lower high':structure['lower_high'],'Retest':retest,'Supply/demand':zone_clear}
         pivot=structure['last_pivot_high']
+    trend=identify_trend(day)
+    checks['15m trend']=trend['trend_valid_buy'] if side=='BUY' else trend['trend_valid_sell']
+    checks['5m trend']=checks['15m trend']
     score=sum(bool(v) for v in checks.values())
     if not retest: status='WAIT'; reason='Breakout confirmed; waiting for valid retest'
     else:
@@ -206,7 +260,7 @@ def build_signal(df:pd.DataFrame,symbol:str,cfg:Config,entry_tf='1m'):
             t1=px+(cfg.min_rr*risk if side=='BUY' else -cfg.min_rr*risk)
             t2=px+(cfg.target2_rr*risk if side=='BUY' else -cfg.target2_rr*risk)
             qty=max(0,int(cfg.risk_per_trade/risk))
-            passed=all(checks[k] for k in ('VWAP','EMA','Volume')) and checks['Retest'] and (checks['Higher low'] if side=='BUY' else checks['Lower high']) and checks['Supply/demand']
+            passed=all(checks[k] for k in ('VWAP','EMA','Volume','15m trend','5m trend')) and checks['Retest'] and (checks['Higher low'] if side=='BUY' else checks['Lower high']) and checks['Supply/demand']
             status=side if passed else 'WATCH'
             reason='All confirmation filters passed' if passed else 'Retest found; one or more confirmation filters failed'
     out={'symbol':symbol,'entry_tf':entry_tf,'signal':status,'side':side,'timestamp':str(ts),'price':px,'entry':px,
@@ -214,7 +268,7 @@ def build_signal(df:pd.DataFrame,symbol:str,cfg:Config,entry_tf='1m'):
          'target2':float(t2) if 't2' in locals() else None,'quantity':int(qty) if 'qty' in locals() else 0,
          'risk_per_share':float(risk) if 'risk' in locals() else None,'orh':r['orh'],'orl':r['orl'],
          'vwap':vwap,'ema20':ema20,'ema50':ema50,'rel_volume':relvol,'score':score,'checks':checks,
-         'demand_zone':zones['demand'],'supply_zone':zones['supply'],'reason':reason}
+         'demand_zone':zones['demand'],'supply_zone':zones['supply'],'trend_15m':trend['trend_15m'],'trend_5m':trend['trend_5m'],'trend':trend['trend'],'trend_reason':trend['trend_reason'],'reason':reason}
     return out
 
 
@@ -289,6 +343,16 @@ def build_open_extreme_signal(df: pd.DataFrame, symbol: str, cfg: Config,
                 'running_high':running_high,'running_low':running_low,
                 'open_high_gap_pct':high_gap*100,'open_low_gap_pct':low_gap*100,
                 'reason':reason}
+    trend=identify_trend(history)
+    trend_ok=trend['trend_valid_sell'] if side=='SELL' else trend['trend_valid_buy']
+    if not trend_ok:
+        return {'symbol':symbol,'entry_tf':entry_tf,'signal':'WATCH',
+                'setup':'OPEN=HIGH' if side=='SELL' else 'OPEN=LOW',
+                'price':float(last.close),'opening_price':opening,
+                'running_high':running_high,'running_low':running_low,
+                'trend_15m':trend['trend_15m'],'trend_5m':trend['trend_5m'],
+                'trend':trend['trend'],'trend_reason':trend['trend_reason'],
+                'reason':'Setup rejected: both 15m and 5m trends must align with trade direction'}
     entry=float(last.close)
     if side=='SELL':
         sl=max(float(last.high),opening*(1+tol))
@@ -308,6 +372,7 @@ def build_open_extreme_signal(df: pd.DataFrame, symbol: str, cfg: Config,
             'quantity':max(0,int(cfg.risk_per_trade/risk)),
             'opening_price':opening,'running_high':running_high,'running_low':running_low,
             'open_high_gap_pct':high_gap*100,'open_low_gap_pct':low_gap*100,
+            'trend_15m':trend['trend_15m'],'trend_5m':trend['trend_5m'],'trend':trend['trend'],'trend_reason':trend['trend_reason'],
             'reason':reason}
 
 
