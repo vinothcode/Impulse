@@ -93,11 +93,11 @@ with live_tab:
             buys=int((sigs.signal=='BUY').sum());sells=int((sigs.signal=='SELL').sum())
             a,b,c=st.columns(3);a.metric('BUY setups',buys);b.metric('SELL setups',sells);c.metric('Watch / wait',int((result.signal.isin(['WATCH','WAIT'])).sum()))
             st.subheader('Confirmed setups')
-            cols=['symbol','entry_tf','signal','price','entry','sl','target1','target2','quantity','score','rel_volume','reason']
+            cols=['symbol','entry_tf','signal','trend_15m','trend_5m','trend','price','entry','sl','target1','target2','quantity','score','rel_volume','reason']
             st.dataframe(sigs[[x for x in ['strategy']+cols if x in sigs]].sort_values('score',ascending=False) if 'score' in sigs else sigs[[x for x in ['strategy']+cols if x in sigs]],use_container_width=True,hide_index=True)
             st.subheader('Watchlist / no-trade')
             watch=result[result.signal.isin(['WATCH','WAIT'])]
-            st.dataframe(watch[[x for x in ['strategy','symbol','entry_tf','setup','signal','price','opening_price','orh','orl','score','reason'] if x in watch]],use_container_width=True,hide_index=True)
+            st.dataframe(watch[[x for x in ['strategy','symbol','entry_tf','setup','signal','trend_15m','trend_5m','trend','price','opening_price','orh','orl','score','reason'] if x in watch]],use_container_width=True,hide_index=True)
             st.download_button('Download live scan CSV',result.to_csv(index=False).encode(),file_name='orb_live_scan.csv',mime='text/csv')
             choices=result.symbol.astype(str)+' · '+result.entry_tf.astype(str)+' · '+result.strategy.astype(str)
             selected=st.selectbox('Inspect stock',choices.tolist())
@@ -262,7 +262,7 @@ with diag_tab:
     st.markdown('''
 - **Open=High/Open=Low:** intraday opening price is compared with the running session high/low using 0.05% tolerance. Price must first move at least 0.15% away, then a completed 1m/5m candle must retest the opening level and reject it. This is a separate strategy from ORB.
 - **Feed:** official Upstox `MarketDataStreamerV3` SDK, `full` mode, with reconnect enabled. The SDK decodes the V3 protobuf feed.
-- **Refresh:** dashboard view auto-refreshes every 3 seconds while the app is open.
+- **Refresh:** use the Refresh dashboard button to update the view; automatic page refresh is disabled.
 - **Instrument master:** latest NSE equity master is downloaded automatically from Upstox's public compressed JSON file; no master CSV upload.
 - **Backfill:** optional current-session 1-minute candles are fetched once per symbol, throttled to 3 requests/second, so the opening range can be recovered when starting after the open.
 - **Backtest data:** historical 1-minute candles are fetched directly from Upstox V3 for the selected equity and date range; no historical CSV upload.
