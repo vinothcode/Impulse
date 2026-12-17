@@ -131,9 +131,11 @@ with bt_tab:
     today=pd.Timestamp.now(tz=IST).date()
     start_date=st.date_input('From date',value=today-timedelta(days=20),max_value=today)
     end_date=st.date_input('To date',value=today,max_value=today)
-    bt_strategy=st.radio('Backtest strategy',['ORB','Open=High / Open=Low','Compare both'],horizontal=True)
+    bt_strategy=st.radio('Strategy selection',
+        ['Auto — run all 3 and select first valid setup','ORB only','Open=High only','Open=Low only','Compare all 3'],
+        horizontal=False)
     entry_tf=st.radio('Entry model',['1m','5m'],horizontal=True)
-    st.caption('Open=High/Open=Low uses 0.05% equality tolerance and requires at least 0.15% move away before a retest. Signals use completed intraday candles only.')
+    st.caption('Open=High/Open=Low: 0.05% equality tolerance; price must first move at least 0.15% away, then retest with a rejection candle.')
     cost=st.number_input('Estimated round-trip costs + slippage (basis points)',min_value=0.0,max_value=100.0,value=11.0,step=1.0)
     if st.button('Fetch Upstox candles & run backtest',type='primary'):
         try:
@@ -151,20 +153,49 @@ with bt_tab:
             m2.metric('Trading sessions',sessions)
             m3.metric('First candle',first_ts.strftime('%d-%b %H:%M'))
             m4.metric('Last candle',last_ts.strftime('%d-%b %H:%M'))
-            # Show source data even when the strategy produces zero entries.
             price_fig=go.Figure(data=[go.Candlestick(x=df.index,open=df.open,high=df.high,low=df.low,close=df.close,name=symbol)])
             price_fig.update_layout(title=f'{symbol} — Upstox 1-minute historical candles',height=430,xaxis_rangeslider_visible=False)
             st.plotly_chart(price_fig,use_container_width=True)
-            if bt_strategy=='ORB':
-                trades=backtest_one(df,symbol,cfg,entry_tf,cost_bps=float(cost),slippage_bps=0)
-            elif bt_strategy=='Open=High / Open=Low':
-                trades=backtest_open_extreme(df,symbol,cfg,entry_tf,cost_bps=float(cost),equality_tolerance_pct=0.0005,min_move_pct=0.0015)
-            else:
+
+            orb_trades=pd.DataFrame()
+            open_extreme_trades=pd.DataFrame()
+            if bt_strategy in ('Auto — run all 3 and select first valid setup','ORB only','Compare all 3'):
                 orb_trades=backtest_one(df,symbol,cfg,entry_tf,cost_bps=float(cost),slippage_bps=0)
-                oh_trades=backtest_open_extreme(df,symbol,cfg,entry_tf,cost_bps=float(cost),equality_tolerance_pct=0.0005,min_move_pct=0.0015)
-                if not orb_trades.empty: orb_trades['strategy']='ORB'
-                if not oh_trades.empty: oh_trades['strategy']='Open=High/Low'
-                trades=pd.concat([orb_trades,oh_trades],ignore_index=True) if not orb_trades.empty or not oh_trades.empty else pd.DataFrame()
+                if not orb_trades.empty: orb_trades=orb_trades.copy();orb_trades['strategy']='ORB'
+            if bt_strategy in ('Auto — run all 3 and select first valid setup','Open=High only','Open=Low only','Compare all 3'):
+                open_extreme_trades=backtest_open_extreme(df,symbol,cfg,entry_tf,cost_bps=float(cost),
+                    equality_tolerance_pct=0.0005,min_move_pct=0.0015)
+                if not open_extreme_trades.empty:
+                    open_extreme_trades=open_extreme_trades.copy()
+                    open_extreme_trades['strategy']=open_extreme_trades['setup'].map(
+                        {'OPEN=HIGH':'Open=High SELL','OPEN=LOW':'Open=Low BUY'}).fillna('Open=High/Low')
+                    if bt_strategy=='Open=High only':
+                        open_extreme_trades=open_extreme_trades[open_extreme_trades.setup=='OPEN=HIGH']
+                    elif bt_strategy=='Open=Low only':
+                        open_extreme_trades=open_extreme_trades[open_extreme_trades.setup=='OPEN=LOW']
+
+            candidates=pd.concat([x for x in (orb_trades,open_extreme_trades) if not x.empty],ignore_index=True) if (not orb_trades.empty or not open_extreme_trades.empty) else pd.DataFrame()
+            if bt_strategy=='Auto — run all 3 and select first valid setup' and not candidates.empty:
+                # One position per symbol per session: whichever strategy produces
+                # the earliest valid entry that day is selected; no overlapping signals.
+                candidates['session_date']=pd.to_datetime(candidates.entry_time).dt.date
+                candidates=candidates.sort_values(['entry_time','strategy'])
+                trades=candidates.drop_duplicates('session_date',keep='first').drop(columns=['session_date']).reset_index(drop=True)
+                st.info('Auto mode evaluates ORB, Open=High SELL and Open=Low BUY. It selects the earliest valid setup per trading day and prevents overlapping strategy trades.')
+            else:
+                trades=candidates.sort_values('entry_time').reset_index(drop=True) if not candidates.empty else pd.DataFrame()
+            if bt_strategy=='Compare all 3' and not trades.empty:
+                st.subheader('Strategy comparison')
+                comparison=trades.groupby('strategy').agg(
+                    trades=('pnl','count'),
+                    wins=('pnl',lambda v:int((v>0).sum())),
+                    net_pnl=('pnl','sum'),
+                    avg_pnl=('pnl','mean')
+                ).reset_index()
+                comparison['win_rate_pct']=comparison.wins/comparison.trades*100
+                st.dataframe(comparison,use_container_width=True,hide_index=True)
+            if not trades.empty:
+                st.caption('Strategy selected for each trade is shown in the trade table and CSV. In comparison mode, strategy trades are evaluated independently and may overlap; do not interpret their combined P&L as a single deployable portfolio.')
             if trades.empty:
                 a,b,c,d=st.columns(4)
                 a.metric('Completed trades',0)
