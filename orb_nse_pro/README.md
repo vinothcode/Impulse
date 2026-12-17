@@ -8,7 +8,8 @@
 - VWAP, EMA20/EMA50, relative volume, swing structure, retest and heuristic supply/demand filters
 - Risk-based quantity, SL, 1.5R and 2.5R targets
 - Streamlit live scanner, per-symbol chart, diagnostics, CSV export
-- Historical CSV backtest with next-bar-open entry and estimated transaction costs
+- Historical Upstox V3 candle backtest with next-bar-open entry and estimated transaction costs
+- Automatic NSE equity instrument master download from Upstox JSON.GZ (no CSV upload)
 - Optional current-session candle backfill, throttled to 3 REST requests/second
 - Auto-refreshing dashboard (3-second refresh)
 - No live order placement
@@ -27,8 +28,8 @@ streamlit run app.py
 
 ## Connect Upstox
 - Create a current Upstox access token through your own Upstox developer app.
-- Download the current Upstox instrument master CSV.
-- In the dashboard, enter the token and upload the instrument master.
+- Enter your Upstox access token in the sidebar.
+- The app downloads the current NSE equity instrument master automatically from Upstox's public JSON.GZ file.
 - Choose symbols and press **Start WebSocket**.
 - Enable current-session backfill to reconstruct the opening range when starting after 09:15. Backfill makes one REST request per selected stock, throttled to 3 requests/second.
 
@@ -43,10 +44,8 @@ The app keeps the token in Streamlit session memory and does not write it to sou
 - Backtest results depend on uploaded data quality. Costs are approximate and do not model all exchange charges, taxes, liquidity, impact, gaps, partial fills or queue position.
 - This is a research and paper-trading tool, not investment advice or an order execution system.
 
-## CSV format for backtesting
-`timestamp,open,high,low,close,volume`
-
-Timestamps should include timezone. Naive timestamps are interpreted as Asia/Kolkata.
+## Historical backtesting
+Select an NSE equity and date range in the Backtesting tab. The app fetches 1-minute candles directly from Upstox V3. Upstox minute history is available from January 2022, with a one-month maximum retrieval window per request; the app splits longer date ranges into smaller requests. The app uses a conservative 3 requests/second throttle.
 
 ## Streamlit integration
 This project is already a Streamlit application. `app.py` is the dashboard entry point and includes Live Scanner, Backtesting, and Diagnostics tabs. To launch on Windows, double-click `START_STREAMLIT.bat`. It creates a local virtual environment, installs dependencies, and runs `streamlit run app.py`.
