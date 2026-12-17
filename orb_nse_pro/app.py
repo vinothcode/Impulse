@@ -172,11 +172,46 @@ with bt_tab:
                 b.metric('Win rate',f'{len(wins)/len(trades):.1%}')
                 c.metric('Net P&L',f"₹{trades.pnl.sum():,.2f}")
                 d.metric('Profit factor',f'{gross_win/gross_loss:.2f}' if gross_loss else '∞')
+                # Trade-by-trade up/down P&L bars: positive trades above zero, losses below.
+                trades=trades.copy()
+                trades['trade_no']=range(1,len(trades)+1)
                 trades['equity']=trades.pnl.cumsum()
-                fig=go.Figure(go.Scatter(x=trades.exit_time,y=trades.equity,mode='lines+markers',name='Net equity'))
-                fig.update_layout(title='Backtest equity curve (after estimated costs)',height=380,xaxis_title='Exit time',yaxis_title='₹')
-                st.plotly_chart(fig,use_container_width=True)
-                st.dataframe(trades,use_container_width=True,hide_index=True)
+                trades['bar_color']=trades.pnl.apply(lambda value: 'Profit' if value>=0 else 'Loss')
+                pnl_fig=go.Figure()
+                for label, color in [('Profit','#16a34a'),('Loss','#dc2626')]:
+                    part=trades[trades.bar_color==label]
+                    pnl_fig.add_trace(go.Bar(x=part.trade_no,y=part.pnl,name=label,marker_color=color,
+                        text=part.pnl.map(lambda value:f'₹{value:,.0f}'),textposition='outside',
+                        hovertemplate='Trade %{x}<br>P&L ₹%{y:,.2f}<extra>'+label+'</extra>'))
+                pnl_fig.add_hline(y=0,line_color='gray',line_width=1)
+                pnl_fig.update_layout(title='Trade-wise P&L — Up / Down',height=400,
+                    xaxis_title='Trade number',yaxis_title='Net P&L (₹)',barmode='overlay',
+                    legend_title='Trade outcome',xaxis=dict(dtick=1))
+                st.plotly_chart(pnl_fig,use_container_width=True)
+
+                # Equity curve: cumulative realised P&L after each closed trade.
+                equity_fig=go.Figure()
+                equity_fig.add_trace(go.Scatter(x=trades.exit_time,y=trades.equity,
+                    mode='lines+markers',name='Cumulative net P&L',
+                    line=dict(width=3),fill='tozeroy'))
+                equity_fig.add_hline(y=0,line_color='gray',line_dash='dash')
+                equity_fig.update_layout(title='Equity curve — cumulative realised P&L',
+                    height=420,xaxis_title='Exit time',yaxis_title='Cumulative net P&L (₹)')
+                st.plotly_chart(equity_fig,use_container_width=True)
+
+                # Daily up/down P&L gives a session-level view of consistency.
+                daily=trades.assign(trading_day=pd.to_datetime(trades.exit_time).dt.strftime('%d %b %Y')).groupby('trading_day',sort=False).pnl.sum().reset_index()
+                daily['outcome']=daily.pnl.apply(lambda value:'Profit' if value>=0 else 'Loss')
+                daily_fig=go.Figure()
+                for label,color in [('Profit','#16a34a'),('Loss','#dc2626')]:
+                    part=daily[daily.outcome==label]
+                    daily_fig.add_trace(go.Bar(x=part.trading_day,y=part.pnl,name=label,marker_color=color))
+                daily_fig.add_hline(y=0,line_color='gray',line_width=1)
+                daily_fig.update_layout(title='Daily realised P&L — Up / Down sessions',
+                    height=360,xaxis_title='Trading day',yaxis_title='Net P&L (₹)',barmode='overlay')
+                st.plotly_chart(daily_fig,use_container_width=True)
+
+                st.dataframe(trades.drop(columns=['bar_color']),use_container_width=True,hide_index=True)
                 st.download_button('Download backtest CSV',trades.to_csv(index=False).encode(),file_name='orb_backtest.csv',mime='text/csv')
         except Exception as e:st.error(f'Backtest failed: {e}')
 
