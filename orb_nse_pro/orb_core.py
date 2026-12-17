@@ -249,11 +249,21 @@ def backtest_one(df:pd.DataFrame,symbol:str,cfg:Config,entry_tf='1m',cost_bps=8.
             if pos is None and taken<cfg.max_trades_per_day and ts.time()>=dtime(9,30):
                 hist=day.iloc[:i]
                 sig=build_signal(hist,symbol,cfg,entry_tf)
-                if sig and sig.get('signal') in ('BUY','SELL') and sig.get('entry'):
-                    entry=float(bar.open); side=sig['signal']; sl=float(sig['sl']); t1=float(sig['target1']);t2=float(sig['target2'])
-                    if (side=='BUY' and sl<entry<t2) or (side=='SELL' and t2<entry<sl):
-                        qty=max(1,int(cfg.risk_per_trade/abs(entry-sl)))
-                        pos={'symbol':symbol,'side':side,'entry_time':ts,'entry':entry,'sl':sl,'target1':t1,'target2':t2,'qty':qty,'entry_tf':entry_tf}
+                if sig and sig.get('signal') in ('BUY','SELL') and sig.get('sl') is not None:
+                    # Fill occurs at the next candle open, not at the signal candle close.
+                    # Keep the structural stop, but recalculate R-multiple targets from
+                    # the actual simulated fill so gaps do not distort reward/risk.
+                    entry=float(bar.open); side=sig['signal']; sl=float(sig['sl'])
+                    risk_per_share=abs(entry-sl)
+                    valid_stop=(side=='BUY' and sl<entry) or (side=='SELL' and sl>entry)
+                    qty=int(cfg.risk_per_trade/risk_per_share) if risk_per_share>0 else 0
+                    if valid_stop and qty>=1:
+                        direction=1 if side=='BUY' else -1
+                        t1=entry+direction*cfg.min_rr*risk_per_share
+                        t2=entry+direction*cfg.target2_rr*risk_per_share
+                        pos={'symbol':symbol,'side':side,'entry_time':ts,'signal_close':float(sig.get('price',entry)),
+                             'entry':entry,'sl':sl,'target1':t1,'target2':t2,'qty':qty,
+                             'risk_per_share':risk_per_share,'entry_tf':entry_tf}
                         taken+=1
         if pos:
             last=day.iloc[-1]; exit_px=float(last.close)
