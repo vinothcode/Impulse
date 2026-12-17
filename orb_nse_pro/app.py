@@ -140,14 +140,38 @@ with bt_tab:
             row=master.loc[master.symbol==symbol].iloc[0]
             with st.spinner(f'Fetching {symbol} 1-minute candles from Upstox…'):
                 df=fetch_historical_candles(token,row.instrument_key,start_date,end_date,interval=1,max_rps=3.0)
-            if df.empty:raise ValueError('Upstox returned no candles for this symbol/date range.')
-            st.success(f'Fetched {len(df):,} candles from Upstox for {symbol}.')
+            if df.empty:raise ValueError('Upstox returned no candles for this symbol/date range. Check token permissions, selected dates and instrument.')
+            sessions=len(set(df.index.date))
+            st.success(f'Fetched {len(df):,} one-minute candles across {sessions} trading sessions for {symbol}.')
+            first_ts=df.index.min();last_ts=df.index.max()
+            m1,m2,m3,m4=st.columns(4)
+            m1.metric('Candles fetched',f'{len(df):,}')
+            m2.metric('Trading sessions',sessions)
+            m3.metric('First candle',first_ts.strftime('%d-%b %H:%M'))
+            m4.metric('Last candle',last_ts.strftime('%d-%b %H:%M'))
+            # Show source data even when the strategy produces zero entries.
+            price_fig=go.Figure(data=[go.Candlestick(x=df.index,open=df.open,high=df.high,low=df.low,close=df.close,name=symbol)])
+            price_fig.update_layout(title=f'{symbol} — Upstox 1-minute historical candles',height=430,xaxis_rangeslider_visible=False)
+            st.plotly_chart(price_fig,use_container_width=True)
             trades=backtest_one(df,symbol,cfg,entry_tf,cost_bps=float(cost),slippage_bps=0)
-            if trades.empty:st.warning('No trades. Confirm data includes complete 09:15–09:29 bars and multiple sessions.')
+            if trades.empty:
+                a,b,c,d=st.columns(4)
+                a.metric('Completed trades',0)
+                b.metric('Win rate','—')
+                c.metric('Net P&L','₹0.00')
+                d.metric('Profit factor','—')
+                st.warning('Candles were fetched successfully, but no trade passed every ORB entry filter in this date range. This is a valid zero-trade backtest, not a data-fetch failure.')
+                st.info('Try a longer date range, or inspect whether the 15-minute opening range, 5-minute breakout, retest, VWAP, EMA, relative-volume, swing-structure and supply/demand conditions aligned.')
+                with st.expander('Inspect fetched candle data'):
+                    st.dataframe(df.tail(1000),use_container_width=True)
             else:
                 wins=trades[trades.pnl>0];losses=trades[trades.pnl<0]
                 gross_win=wins.pnl.sum();gross_loss=abs(losses.pnl.sum())
-                a,b,c,d=st.columns(4);a.metric('Trades',len(trades));b.metric('Win rate',f'{len(wins)/len(trades):.1%}');c.metric('Net P&L',f"₹{trades.pnl.sum():,.2f}");d.metric('Profit factor',f'{gross_win/gross_loss:.2f}' if gross_loss else '∞')
+                a,b,c,d=st.columns(4)
+                a.metric('Trades',len(trades))
+                b.metric('Win rate',f'{len(wins)/len(trades):.1%}')
+                c.metric('Net P&L',f"₹{trades.pnl.sum():,.2f}")
+                d.metric('Profit factor',f'{gross_win/gross_loss:.2f}' if gross_loss else '∞')
                 trades['equity']=trades.pnl.cumsum()
                 fig=go.Figure(go.Scatter(x=trades.exit_time,y=trades.equity,mode='lines+markers',name='Net equity'))
                 fig.update_layout(title='Backtest equity curve (after estimated costs)',height=380,xaxis_title='Exit time',yaxis_title='₹')
