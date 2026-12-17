@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 from streamlit_autorefresh import st_autorefresh
 from orb_core import Config, build_signal, backtest_one, clean_ohlcv
 from live_feed import LiveFeedManager
-from upstox_data import backfill_current_session
+from upstox_data import backfill_current_session, fetch_nse_equity_universe, fetch_historical_candles
 
 IST=ZoneInfo('Asia/Kolkata')
 st.set_page_config(page_title='NSE ORB Pro Live',page_icon='📈',layout='wide')
@@ -18,8 +18,6 @@ st.caption('15-minute opening range • 5-minute breakout confirmation • 1-min
 with st.sidebar:
     st.header('Connection')
     token=st.text_input('Upstox access token',type='password',help='Used in memory for this session; do not paste it into source code.')
-    uploaded=st.file_uploader('Upload Upstox instrument-master CSV',type=['csv'])
-    master_path=st.text_input('Or instrument-master CSV path',value='complete.csv')
     symbol_filter=st.text_area('Symbols (optional; comma separated)',value='RELIANCE,SBIN,ICICIBANK,TCS,INFY')
     max_symbols=st.number_input('Maximum subscribed stocks',min_value=1,max_value=1500,value=100,step=25)
     backfill=st.checkbox('Backfill current-session 1-minute candles on start',value=True,help='Uses one REST request per stock, throttled to 3 requests/second, before starting WebSocket.')
@@ -31,21 +29,12 @@ with st.sidebar:
 
 cfg=Config(risk_per_trade=float(risk),relative_volume_min=float(relvol),retest_tolerance_pct=float(retest))
 
-def load_universe(file_obj,path):
-    raw=pd.read_csv(file_obj if file_obj is not None else path,low_memory=False)
-    cols={c.lower().strip():c for c in raw.columns}
-    def col(*names):
-        for n in names:
-            if n in cols:return cols[n]
-        return None
-    k=col('instrument_key','instrumentkey','instrument_token');s=col('trading_symbol','tradingsymbol','symbol','short_name')
-    seg=col('segment','exchange_segment');typ=col('instrument_type','instrumenttype','type')
-    if not k or not s:raise ValueError(f'Instrument key / symbol columns not found. Columns: {list(raw.columns)}')
-    mask=raw[k].astype(str).str.startswith('NSE_EQ|')
-    if seg:mask &= raw[seg].astype(str).str.upper().str.contains('NSE_EQ|NSE',regex=True)
-    if typ:mask &= raw[typ].astype(str).str.upper().isin(['EQ','EQUITY','NA',''])
-    u=pd.DataFrame({'instrument_key':raw.loc[mask,k].astype(str),'symbol':raw.loc[mask,s].astype(str)})
-    u=u.drop_duplicates('symbol').sort_values('symbol')
+@st.cache_data(ttl=21600,show_spinner=False)
+def load_nse_master():
+    return fetch_nse_equity_universe()
+
+def load_universe():
+    u=load_nse_master().copy()
     if symbol_filter.strip():
         wanted={x.strip().upper() for x in symbol_filter.split(',') if x.strip()}
         u=u[u.symbol.str.upper().isin(wanted)]
@@ -61,7 +50,8 @@ with live_tab:
     if start:
         try:
             if not token:st.error('Enter Upstox access token.');st.stop()
-            u=load_universe(uploaded,master_path)
+            with st.spinner('Downloading latest NSE equity instrument master from Upstox…'):
+                u=load_universe()
             if u.empty:st.error('No NSE_EQ instruments matched. Check master file and symbol filter.');st.stop()
             h=str(hash(tuple(u.instrument_key.tolist())))
             manager=LiveFeedManager(token,u,'full')
@@ -126,23 +116,32 @@ with live_tab:
             with st.expander(f'Feed diagnostics ({len(errors)})'):st.text('\n'.join(errors[-30:]))
         st.caption('The dashboard refresh button reruns the view. WebSocket callbacks continue in the background while this Streamlit process remains running.')
     else:
-        st.info('Upload the Upstox instrument master, enter your token and press Start WebSocket. For an ORB session, start before 09:15 IST.')
+        st.info('Enter your Upstox token and press Start WebSocket. The NSE equity instrument list is downloaded automatically from Upstox. For an ORB session, start before 09:15 IST.')
 
 with bt_tab:
     st.subheader('Historical ORB backtest')
-    st.write('Upload 1-minute OHLCV candles. Required: timestamp, open, high, low, close, volume. Include multiple trading days for useful statistics.')
-    f=st.file_uploader('Historical 1-minute CSV',type=['csv'],key='backtest_csv')
-    symbol=st.text_input('Symbol for report',value='RELIANCE')
+    st.write('Historical candles are fetched directly from Upstox V3. No CSV upload is required.')
+    try:
+        master=load_nse_master()
+        bt_symbols=master.symbol.tolist()
+    except Exception as e:
+        master=pd.DataFrame(columns=['symbol','instrument_key']);bt_symbols=[];st.error(f'Could not load Upstox NSE instrument master: {e}')
+    default_symbol=bt_symbols.index('RELIANCE') if 'RELIANCE' in bt_symbols else 0
+    symbol=st.selectbox('NSE equity',bt_symbols,index=default_symbol) if bt_symbols else st.text_input('Symbol','RELIANCE')
+    today=pd.Timestamp.now(tz=IST).date()
+    start_date=st.date_input('From date',value=today-timedelta(days=20),max_value=today)
+    end_date=st.date_input('To date',value=today,max_value=today)
     entry_tf=st.radio('Entry model',['1m','5m'],horizontal=True)
     cost=st.number_input('Estimated round-trip costs + slippage (basis points)',min_value=0.0,max_value=100.0,value=11.0,step=1.0)
-    if f and st.button('Run historical backtest',type='primary'):
+    if st.button('Fetch Upstox candles & run backtest',type='primary'):
         try:
-            raw=pd.read_csv(f);raw.columns=[c.lower().strip() for c in raw.columns]
-            if 'timestamp' not in raw:raise ValueError('CSV needs timestamp column')
-            ts=pd.to_datetime(raw.timestamp,errors='coerce')
-            ts=ts.dt.tz_localize(IST) if ts.dt.tz is None else ts.dt.tz_convert(IST)
-            raw['timestamp']=ts
-            df=clean_ohlcv(raw.set_index('timestamp'))
+            if not token:raise ValueError('Enter your Upstox access token in the sidebar first.')
+            if end_date<start_date:raise ValueError('End date must be on or after start date.')
+            row=master.loc[master.symbol==symbol].iloc[0]
+            with st.spinner(f'Fetching {symbol} 1-minute candles from Upstox…'):
+                df=fetch_historical_candles(token,row.instrument_key,start_date,end_date,interval=1,max_rps=3.0)
+            if df.empty:raise ValueError('Upstox returned no candles for this symbol/date range.')
+            st.success(f'Fetched {len(df):,} candles from Upstox for {symbol}.')
             trades=backtest_one(df,symbol,cfg,entry_tf,cost_bps=float(cost),slippage_bps=0)
             if trades.empty:st.warning('No trades. Confirm data includes complete 09:15–09:29 bars and multiple sessions.')
             else:
@@ -162,7 +161,9 @@ with diag_tab:
     st.markdown('''
 - **Feed:** official Upstox `MarketDataStreamerV3` SDK, `full` mode, with reconnect enabled. The SDK decodes the V3 protobuf feed.
 - **Refresh:** dashboard view auto-refreshes every 3 seconds while the app is open.
+- **Instrument master:** latest NSE equity master is downloaded automatically from Upstox's public compressed JSON file; no master CSV upload.
 - **Backfill:** optional current-session 1-minute candles are fetched once per symbol, throttled to 3 requests/second, so the opening range can be recovered when starting after the open.
+- **Backtest data:** historical 1-minute candles are fetched directly from Upstox V3 for the selected equity and date range; no historical CSV upload.
 - **Subscriptions:** instrument keys are chunked into groups of 500; Full-mode total subscription limits still apply to your Upstox plan.
 - **Opening range:** first fifteen complete 1-minute bars, 09:15–09:29 IST. ORH = highest high; ORL = lowest low.
 - **Breakout:** a completed 5-minute candle must close above ORH or below ORL.
@@ -172,5 +173,5 @@ with diag_tab:
 - **Zones:** supply/demand are candle-displacement heuristics, not institutional order-flow identification.
 - **Backtest:** signal evaluated on completed bars, entry at next bar open; stop is assumed to execute first if stop and target are both touched in one candle. Estimated costs are configurable.
 ''')
-    st.warning('Important: Start the feed before 09:15 IST. If the app starts later, it cannot reconstruct the opening range from ticks received after startup. Use a historical/intraday candle backfill before trading if you start late. This build does not automatically place, modify or cancel orders. Paper-test and independently verify all fills, charges and market data.')
+    st.warning('Upstox V3 minute history is available from January 2022, with a one-month retrieval limit per request; the app splits longer ranges into smaller requests. Start the feed before 09:15 IST. If the app starts later, it cannot reconstruct the opening range from ticks received after startup. Use a historical/intraday candle backfill before trading if you start late. This build does not automatically place, modify or cancel orders. Paper-test and independently verify all fills, charges and market data.')
     st.markdown('**Official references:** [Upstox Market Data Feed V3](https://upstox.com/developer/api-documentation/v3/get-market-data-feed/) · [Upstox Python SDK](https://github.com/upstox/upstox-python)')
